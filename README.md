@@ -373,7 +373,7 @@ Further information: [Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMA
 
 Deployment references: [Portainer](docs/PORTAINER.md), [Backup and restore](docs/BACKUP_RESTORE.md), and [Upgrading](docs/UPGRADING.md).
 
-For restarting VerseLink after SCMDB publishes updated Live crafting data, see [Home Assistant Live patch refresh](docs/HOME_ASSISTANT_SCMDB_REFRESH.md).
+For a Home Assistant guide that monitors the official RSI RSS feed and restarts VerseLink after a new Live server patch, see [Home Assistant Live patch refresh](docs/HOME_ASSISTANT_SCMDB_REFRESH.md).
 
 ## License
 
