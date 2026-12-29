@@ -1,30 +1,33 @@
-# Home Assistant: restart VerseLink after SCMDB Live data changes
+# Home Assistant: restart VerseLink after a Star Citizen Live server patch
 
 ## Goal
 
-VerseLink synchronizes SCMDB crafting blueprint reference data during application startup. It does not refresh this reference snapshot on a timer. Restarting the VerseLink application process causes the sync to run again; PostgreSQL does not need to restart.
+When RSI deploys a new full Live server patch (for example 4.10.3 or 5.0.0), Home Assistant can restart the VerseLink DEV and PROD **app** containers so VerseLink imports current SCMDB crafting-blueprint reference data. Client-only hotfix build changes do not trigger a restart. PostgreSQL does not need to restart.
 
-This guide shows a Home Assistant pattern for detecting a new SCMDB Live crafting-data version and asking Portainer to restart the VerseLink DEV and PROD app containers. The database containers are not targeted.
+## TrackerSC as the notification source
 
-## Recommended trigger: the data VerseLink actually consumes
+TrackerSC's website says it monitors the RSI website around the clock and sends email or Discord notifications as changes are detected. Its public site describes this as “real-time,” but does not publish a polling interval or a public API/feed for Home Assistant.
 
-VerseLink's `syncReferenceData()` reads `https://scmdb.net/data/latest.json`, selects `channels.live.files.crafting_blueprints`, downloads that file, and stores its `live.version` as the source version. Tracking both fields covers a new Live version and a changed crafting-blueprint file reference.
+The Discord notification shown in the related report is useful because it is a **Live Deployment** alert containing the full RSI build string, such as `4.10.3-live.13165946`. The automation should extract only the semantic server patch (`4.10.3`) and ignore the build number after `-live.`. It should act only on a new Live Deployment patch version.
 
-Add a REST sensor (merge this into the existing `rest:` section if one exists):
+The Home Assistant Discord integration is outbound only; it cannot read incoming Discord messages or trigger automations from them. TrackerSC email notifications can instead be received by Home Assistant's IMAP integration. IMAP-Push is enabled by default when supported by the mail server; if the server is unreliable, Home Assistant falls back to polling. TrackerSC does not document how often its own RSI checks run, so the end-to-end delay cannot be stated exactly.
 
-```yaml
-rest:
-  - resource: https://scmdb.net/data/latest.json
-    scan_interval: 900
-    timeout: 15
-    sensor:
-      - name: SCMDB Live crafting data version
-        unique_id: scmdb_live_crafting_data_version
-        value_template: >-
-          {{ value_json.channels.live.version }}|{{ value_json.channels.live.files.crafting_blueprints }}
+## Home Assistant event flow
+
+1. Enable TrackerSC email notifications for RSI Live Deployment messages, using the same alert type already arriving in Discord.
+2. Add the mailbox to Home Assistant's IMAP integration. Enable message text in the IMAP event options so the automation can inspect the message body.
+3. Create an `input_text` helper named `input_text.sc_live_server_patch_version` and initialize it to the currently deployed semantic version (for example `5.0.0`). This prevents the first message read after setup from causing an unnecessary restart.
+4. Trigger on new IMAP messages. Continue only when the text identifies `Live Deployment`, contains a semantic version followed by `-live.<build>`, and the semantic version differs from the helper's stored value.
+5. Call the two Portainer restart commands below for DEV and PROD, then store the new semantic version in the helper. Do not target either PostgreSQL container.
+
+Example extraction expression for the IMAP message text:
+
+```jinja
+{{ trigger.event.data['text']
+   | regex_findall_index('Star Citizen Alpha ([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)-live\\.[0-9]+', 0) }}
 ```
 
-The sensor state is a pair: the manifest's Live version and the referenced crafting-blueprint file. A state change is the event that should cause the app restart. This is a more direct signal for VerseLink's reference refresh than a social post or a patch announcement.
+The TrackerSC email body should be checked once before relying on this expression, since its exact email layout is not documented. If the email does not include the same Live Deployment text as the Discord embed, the filter needs to match the email's actual body.
 
 ## Portainer restart commands
 
@@ -52,50 +55,15 @@ rest_command:
       X-API-Key: !secret portainer_api_key
 ```
 
-Use the Portainer environment ID and the container IDs for the **app** containers. Do not use the database container IDs. Keep Portainer reachable only on a trusted network and use HTTPS with a certificate Home Assistant trusts.
+Use the Portainer environment ID and the container IDs for the **app** containers. Do not use database container IDs. Keep Portainer reachable only on a trusted network and use HTTPS with a certificate Home Assistant trusts.
 
-## Automation
+## RSI status page as a direct alternative
 
-This example does not restart on first sensor initialization, or when the sensor becomes unavailable. It restarts both app containers in parallel only after a known valid sensor state changes:
+RSI's public incident history shows Live Deployment entries with the deployed version. The page is available at <https://status.robertsspaceindustries.com/issues/index.html>. The commonly documented Statuspage JSON URL `/api/v2/incidents.json` returned a 404 when checked on 2026-12-29, so it must not be used as if it were a working feed. A Home Assistant page scraper could be considered only after its current HTML and extraction behavior are verified.
 
-```yaml
-- id: verselink_restart_after_scmdb_live_data_change
-  alias: Restart VerseLink after SCMDB Live data change
-  triggers:
-    - trigger: state
-      entity_id: sensor.scmdb_live_crafting_data_version
-  conditions:
-    - condition: template
-      value_template: >-
-        {{ trigger.from_state is not none
-           and trigger.to_state is not none
-           and trigger.from_state.state not in ['unknown', 'unavailable']
-           and trigger.to_state.state not in ['unknown', 'unavailable']
-           and trigger.from_state.state != trigger.to_state.state }}
-  actions:
-    - parallel:
-        - action: rest_command.verselink_dev_restart
-        - action: rest_command.verselink_prod_restart
-  mode: single
-```
+## Validation and scope
 
-Review the automation trace after the first real manifest update. Confirm that both app containers restarted and became healthy, and that both logs report a successful SCMDB reference sync. No database restart is part of this flow.
-
-## RSI and Reddit version sources
-
-Checked on 2026-12-29:
-
-- **RSI Status** (<https://status.robertsspaceindustries.com/>) is the best official signal for a full Live deployment. Its public Statuspage incidents endpoint is <https://status.robertsspaceindustries.com/api/v2/incidents.json>; a `Live Deployment` incident can include the full deployed build string. It may not represent every client hotfix.
-- **RSI Patch Notes** (<https://robertsspaceindustries.com/en/patch-notes>) is authoritative for major release notes, but the page is not a dependable current-build sensor for every hotfix.
-- **RSI Spectrum Patch Notes / Hotfix Central** is where the detailed client and DGS hotfix build numbers are published. It distinguishes the latest LIVE client CL from the DGS build and may be updated without a new full deployment incident.
-- **Reddit** can surface/repost Hotfix Central updates quickly, but it is secondary and should not be the automation's authority. For example, the 2026-12-23 community post reported client CL `13486822` on LIVE while DGS CL `13468618` remained on LIVE and the newer DGS build was still testing: <https://www.reddit.com/r/LowSodiumStarCitizen/comments/1yrcqko/hotfix_channel_is_now_open/>.
-- The RSI Status deployment entry for 2026-12-19 still reported `5.0.0-live.13468618`. That difference demonstrates why polling only the Status incident feed can miss later client hotfixes.
-
-For VerseLink's purpose, the SCMDB Live manifest is the recommended automation trigger because it is the exact reference-data source VerseLink imports. RSI Status and Spectrum remain useful for explaining which game build caused a change; Reddit is corroboration only.
-
-## Scope and limitations
-
-- Restart the VerseLink DEV and PROD **app** containers only; leave their PostgreSQL containers running.
-- The example requires the Portainer environment ID, each app container ID, and a Portainer API token from the local deployment. These values must be filled in locally.
-- The example does not restart on initial sensor setup. If Home Assistant was offline for the first manifest change and had no previous valid sensor state, verify the sensor and restart the two app containers manually once.
-- A manifest change can reflect SCMDB data publication as well as a Star Citizen build change. Both are relevant because VerseLink needs to import the new crafting-blueprint reference file.
+- After the first new server patch, review the Home Assistant automation trace and confirm both VerseLink app containers restarted and became healthy.
+- Check both app logs for a successful SCMDB reference sync.
+- The example requires local TrackerSC email setup, the IMAP config entry, Portainer environment/container IDs, and a Portainer API token. None of these values belong in this repository.
+- This is a Home Assistant guide; the VerseLink PR does not change application code, the database, Portainer, or the user's Home Assistant instance.
